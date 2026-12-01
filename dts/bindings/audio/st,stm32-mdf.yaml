@@ -39,6 +39,7 @@ child-binding:
       property-allowlist:
         - reg
         - interrupts
+        - dmas
     - name: pinctrl-device.yaml
 
   properties:

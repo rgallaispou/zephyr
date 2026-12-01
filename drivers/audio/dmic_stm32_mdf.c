@@ -12,6 +12,8 @@
 #include <zephyr/drivers/clock_control/stm32_clock_control.h>
 #include <zephyr/drivers/pinctrl.h>
 #include <zephyr/drivers/reset.h>
+#include <zephyr/drivers/dma/dma_stm32.h>
+#include <zephyr/drivers/dma.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/pm/device.h>
 #include <zephyr/sys/byteorder.h>
@@ -55,6 +57,7 @@ struct dmic_stm32_mdf_data {
 	MDF_FilterConfigTypeDef filter_config;
 	volatile enum dmic_state state;
 	struct k_mem_slab *mem_slab;
+	struct stream *dma_stream;
 	struct k_msgq *rx_queue;
 	uint16_t block_size;
 	uint32_t chan_map;
@@ -340,6 +343,7 @@ static void dmic_stm32_mdf_dma_callback()
 static int dmic_stm32_mdf_start(const struct device *dev)
 {
 	struct dmic_stm32_mdf_data *data = dev->data;
+	struct stream *stream = data->dma_stream;
 	HAL_StatusTypeDef hal_ret;
 	int ret;
 
@@ -348,51 +352,53 @@ static int dmic_stm32_mdf_start(const struct device *dev)
 	 */
 	dmic_stm32_mdf_purge_rx_queue(data);
 
-	if (drv_cfg->dma_dev != NULL) {
+	//if (stream->dma != NULL) {
 		/* Handle DMA here */
-		data->dma_block.block_size = data->dma_half_block_size_in_bytes * 2;
-		data->dma_block.source_address = (uint32_t)&data->hfilter.Instance->FLTRDATAR;
-		data->dma_block.dest_address = (uint32_t)data->dma_buffer;
-		data->dma_block.source_addr_adj = DMA_ADDR_ADJ_NO_CHANGE;
-		data->dma_block.dest_addr_adj = DMA_ADDR_ADJ_INCREMENT;
-		data->dma_block.source_reload_en = 1;
-		data->dma_block.dest_reload_en = 1;
-		data->dma_block.next_block = NULL;
+		//data->dma_block.block_size = data->dma_half_block_size_in_bytes * 2;
+		//data->dma_block.source_address = (uint32_t)&data->hfilter.Instance->FLTRDATAR;
+		//data->dma_block.dest_address = (uint32_t)data->dma_buffer;
+		//data->dma_block.source_addr_adj = DMA_ADDR_ADJ_NO_CHANGE;
+		//data->dma_block.dest_addr_adj = DMA_ADDR_ADJ_INCREMENT;
+		//data->dma_block.source_reload_en = 1;
+		//data->dma_block.dest_reload_en = 1;
+		//data->dma_block.next_block = NULL;
 
-		struct dma_config dma_cfg = {
-			.channel_direction = PERIPHERAL_TO_MEMORY,
-			.source_data_size = 4,
-			.dest_data_size = 4,
-			.source_burst_length = 4,
-			.dest_burst_length = 4,
-			.block_count = 1,
-			.dma_slot = drv_cfg->dma_slot,
-			.head_block = &data->dma_block,
-			.dma_callback = dmic_stm32_mdf_dma_callback,
-			.user_data = (void *)dev,
-			.cyclic = 1,
-			.half_complete_callback_en = 1,
-		};
+		// DMA configuration is statically initialized
+		//
+		//struct dma_config dma_cfg = {
+		//	.channel_direction = PERIPHERAL_TO_MEMORY,
+		//	.source_data_size = 4,
+		//	.dest_data_size = 4,
+		//	.source_burst_length = 4,
+		//	.dest_burst_length = 4,
+		//	.block_count = 1,
+		//	.dma_slot = drv_cfg->dma_slot,
+		//	.head_block = &data->dma_block,
+		//	.dma_callback = dmic_stm32_mdf_dma_callback,
+		//	.user_data = (void *)dev,
+		//	.cyclic = 1,
+		//	.half_complete_callback_en = 1,
+		//};
 
-		ret = dma_config(drv_cfg->dma_dev, drv_cfg->dma_channel, &dma_cfg);
-		if (ret < 0) {
-			LOG_ERR("Failed to configure DMA: %d", ret);
-			return ret;
-		}
+		//ret = dma_config(drv_cfg->dma_dev, drv_cfg->dma_channel, &dma_cfg);
+		//if (ret < 0) {
+		//	LOG_ERR("Failed to configure DMA: %d", ret);
+		//	return ret;
+		//}
 
-		ret = dma_start(drv_cfg->dma_dev, drv_cfg->dma_channel);
-		if (ret < 0) {
-			LOG_ERR("Failed to start DMA: %d", ret);
-			return ret;
-		}
+		//ret = dma_start(drv_cfg->dma_dev, drv_cfg->dma_channel);
+		//if (ret < 0) {
+		//	LOG_ERR("Failed to start DMA: %d", ret);
+		//	return ret;
+		//}
 
 		/* RDMAEN is already set, just trigger the basic software start */
-		hal_ret = HAL_DFSDM_FilterRegularStart(&data->hfilter);
-		if (hal_ret != HAL_OK) {
-			LOG_ERR("Failed to start DFSDM filter");
-			return -EIO;
-		}
-	} else {
+		//hal_ret = HAL_DFSDM_FilterRegularStart(&data->hfilter);
+		//if (hal_ret != HAL_OK) {
+		//	LOG_ERR("Failed to start DFSDM filter");
+		//	return -EIO;
+		//}
+	//} else {
 		/* Allocate memory slab */
 		ret = k_mem_slab_alloc(data->mem_slab, &data->buffer, K_NO_WAIT);
 		if (ret < 0) {
@@ -410,7 +416,7 @@ static int dmic_stm32_mdf_start(const struct device *dev)
 			data->buffer = NULL;
 			return -EIO;
 		}
-	}
+	//}
 
 	data->state = DMIC_STATE_ACTIVE;
 
@@ -423,12 +429,12 @@ static int dmic_stm32_mdf_stop(const struct device *dev)
 	HAL_StatusTypeDef hal_ret;
 
 	/* Stop MDF acquisition */
-	if (drv_dma != NULL) {
-		hal_ret = HAL_MDF_AcqStop(&data->mdf);
-+		dma_stop(drv_cfg->dma_dev, drv_cfg->dma_channel);
-	} else {
+	//if (drv_dma != NULL) {
+	//	hal_ret = HAL_MDF_AcqStop(&data->hmdf);
+	//	dma_stop(drv_cfg->dma_dev, drv_cfg->dma_channel);
+	//} else {
 		hal_ret = HAL_MDF_AcqStop_IT(&data->hmdf);
-	}
+	//}
 
 	if (hal_ret != HAL_OK) {
 		LOG_ERR("Failed to stop MDF in IRQ mode");
