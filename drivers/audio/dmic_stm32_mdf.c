@@ -42,13 +42,11 @@ struct dmic_stm32_mdf_scales {
 };
 
 struct stream {
-	const struct device *dma;
+	const struct device *dev;
 	uint32_t channel; /* stores the channel for dma or mux */
-	struct dma_config dma_cfg;
-	struct dma_block_config dma_blk_cfg;
+	struct dma_config cfg;
+	struct dma_block_config blk_cfg;
 	uint8_t priority;
-	bool src_addr_increment;
-	bool dst_addr_increment;
 	int fifo_threshold;
 };
 
@@ -57,7 +55,7 @@ struct dmic_stm32_mdf_data {
 	MDF_FilterConfigTypeDef filter_config;
 	volatile enum dmic_state state;
 	struct k_mem_slab *mem_slab;
-	struct stream *dma_stream;
+	struct stream dma_stream;
 	struct k_msgq *rx_queue;
 	uint16_t block_size;
 	uint32_t chan_map;
@@ -343,7 +341,6 @@ static void dmic_stm32_mdf_dma_callback()
 static int dmic_stm32_mdf_start(const struct device *dev)
 {
 	struct dmic_stm32_mdf_data *data = dev->data;
-	struct stream *stream = data->dma_stream;
 	HAL_StatusTypeDef hal_ret;
 	int ret;
 
@@ -354,31 +351,8 @@ static int dmic_stm32_mdf_start(const struct device *dev)
 
 	//if (stream->dma != NULL) {
 		/* Handle DMA here */
-		//data->dma_block.block_size = data->dma_half_block_size_in_bytes * 2;
-		//data->dma_block.source_address = (uint32_t)&data->hfilter.Instance->FLTRDATAR;
-		//data->dma_block.dest_address = (uint32_t)data->dma_buffer;
-		//data->dma_block.source_addr_adj = DMA_ADDR_ADJ_NO_CHANGE;
-		//data->dma_block.dest_addr_adj = DMA_ADDR_ADJ_INCREMENT;
-		//data->dma_block.source_reload_en = 1;
-		//data->dma_block.dest_reload_en = 1;
-		//data->dma_block.next_block = NULL;
 
 		// DMA configuration is statically initialized
-		//
-		//struct dma_config dma_cfg = {
-		//	.channel_direction = PERIPHERAL_TO_MEMORY,
-		//	.source_data_size = 4,
-		//	.dest_data_size = 4,
-		//	.source_burst_length = 4,
-		//	.dest_burst_length = 4,
-		//	.block_count = 1,
-		//	.dma_slot = drv_cfg->dma_slot,
-		//	.head_block = &data->dma_block,
-		//	.dma_callback = dmic_stm32_mdf_dma_callback,
-		//	.user_data = (void *)dev,
-		//	.cyclic = 1,
-		//	.half_complete_callback_en = 1,
-		//};
 
 		//ret = dma_config(drv_cfg->dma_dev, drv_cfg->dma_channel, &dma_cfg);
 		//if (ret < 0) {
@@ -838,38 +812,51 @@ static int dmic_stm32_mdf_device_init(const struct device *dev)
 	return pm_device_driver_init(dev, dmic_stm32_mdf_pm_action);
 }
 
+//data->dma_block.block_size = data->dma_half_block_size_in_bytes * 2;
+//data->dma_block.source_address = (uint32_t)&data->hfilter.Instance->FLTRDATAR;
+//data->dma_block.dest_address = (uint32_t)data->dma_buffer;
+//data->dma_block.source_reload_en = 1;
+//data->dma_block.dest_reload_en = 1;
+//data->dma_block.next_block = NULL;
+//
+//struct dma_config dma_cfg = {
+//	.source_data_size = 4,
+//	.dest_data_size = 4,
+//	.source_burst_length = 4,
+//	.dest_burst_length = 4,
+//	.head_block = &data->dma_block,
+//	.user_data = (void *)dev,
+//	.cyclic = 1,
+//	.half_complete_callback_en = 1,
+//};
+
 #ifdef CONFIG_DMIC_STM32_MDF_DMA
 
-#define MDF_DMA_CHANNEL_INIT(flt, src, dest)                                                       \
-	.dma = {                                                                                   \
-		.dma_dev = DEVICE_DT_GET(DT_DMAS_CTLR_BY_IDX(flt 0)),                              \
-		.channel = DT_DMAS_CELL_BY_IDX(flt, 0, channel),                                   \
-		.dma_cfg = {                                                                       \
-			.dma_slot = STM32_DT_DMA_SLOT_BY_IDX(flt, 0),                              \
-			.channel_direction = STM32_DMA_CONFIG_DIRECTION(                           \
-				STM32_DT_DMA_CHANNEL_CONFIG_BY_IDX(flt, 0)),                       \
-			.source_data_size = STM32_DMA_CONFIG_##src##_DATA_SIZE(                    \
-				STM32_DT_DMA_CHANNEL_CONFIG_BY_IDX(flt, 0)),                       \
-			.dest_data_size = STM32_DMA_CONFIG_##dest##_DATA_SIZE(                     \
-				STM32_DT_DMA_CHANNEL_CONFIG_BY_IDX(flt, 0)),                       \
-			/* single transfers (burst length = data size) */                          \
-			.source_burst_length = STM32_DMA_CONFIG_##src##_DATA_SIZE(                 \
-				STM32_DT_DMA_CHANNEL_CONFIG_BY_IDX(flt, 0)),                       \
-			.dest_burst_length = STM32_DMA_CONFIG_##dest##_DATA_SIZE(                  \
-				STM32_DT_DMA_CHANNEL_CONFIG_BY_IDX(flt, 0)),                       \
-			.channel_priority = STM32_DMA_CONFIG_PRIORITY(                             \
-				STM32_DT_DMA_CHANNEL_CONFIG_BY_IDX(flt, 0)),                       \
-			.dma_callback = dma_callback,                                              \
-			.block_count = 2,                                                          \
-		},                                                                                 \
-		.src_addr_increment = STM32_DMA_CONFIG_##src##_ADDR_INC(                           \
-			STM32_DT_DMA_CHANNEL_CONFIG_BY_IDX(flt, 0)),                               \
-		.dst_addr_increment = STM32_DMA_CONFIG_##dest##_ADDR_INC(                          \
-			STM32_DT_DMA_CHANNEL_CONFIG_BY_IDX(flt, 0)),                               \
-	}
+#define MDF_DMA_CHANNEL_INIT(flt, src, dest)                                               \
+	.dev = DEVICE_DT_GET(DT_DMAS_CTLR_BY_IDX(flt, 0)),                                 \
+	.channel = DT_DMAS_CELL_BY_IDX(flt, 0, channel),                                   \
+	.cfg = {                                                                           \
+		.dma_slot = STM32_DT_DMA_SLOT_BY_IDX(flt, 0),                              \
+		.channel_direction = src##_TO_##dest,                                      \
+		.source_data_size = STM32_DMA_CONFIG_##src##_DATA_SIZE(                    \
+			STM32_DT_DMA_CHANNEL_CONFIG_BY_IDX(flt, 0)),                       \
+		.dest_data_size = STM32_DMA_CONFIG_##dest##_DATA_SIZE(                     \
+			STM32_DT_DMA_CHANNEL_CONFIG_BY_IDX(flt, 0)),                       \
+		/* single transfers (burst length = data size) */                          \
+		.source_burst_length = STM32_DMA_CONFIG_##src##_DATA_SIZE(                 \
+			STM32_DT_DMA_CHANNEL_CONFIG_BY_IDX(flt, 0)),                       \
+		.dest_burst_length = STM32_DMA_CONFIG_##dest##_DATA_SIZE(                  \
+			STM32_DT_DMA_CHANNEL_CONFIG_BY_IDX(flt, 0)),                       \
+		.channel_priority = STM32_DMA_CONFIG_PRIORITY(                             \
+			STM32_DT_DMA_CHANNEL_CONFIG_BY_IDX(flt, 0)),                       \
+		.dma_callback = dmic_stm32_mdf_dma_callback,                               \
+		.block_count = 1,                                                          \
+	},                                                                                 \
+	/* .src_addr_increment = DMA_ADDR_ADJ_NO_CHANGE, */                                \
+	/* .dst_addr_increment = DMA_ADDR_ADJ_INCREMENT, */                                \
 
 #define MDF_DMA_CHANNEL(flt, src, dest)                                                            \
-	.dma = {                                                                                   \
+	.dma_stream = {                                                                            \
 		COND_CODE_1(DT_DMAS_HAS_IDX(flt, 0),                                               \
 			    (MDF_DMA_CHANNEL_INIT(flt, src, dest)),                                \
 			    (NULL))                                                                \
