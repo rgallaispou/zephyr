@@ -341,6 +341,7 @@ static void dmic_stm32_mdf_dma_callback()
 static int dmic_stm32_mdf_start(const struct device *dev)
 {
 	struct dmic_stm32_mdf_data *data = dev->data;
+	struct stream *dma_stream = &data->dma_stream;
 	HAL_StatusTypeDef hal_ret;
 	int ret;
 
@@ -349,30 +350,31 @@ static int dmic_stm32_mdf_start(const struct device *dev)
 	 */
 	dmic_stm32_mdf_purge_rx_queue(data);
 
-	//if (stream->dma != NULL) {
+	/* Does dma_stream exists without DMA support ? */
+	if (dma_stream->dev != NULL) {
 		/* Handle DMA here */
+		ret = dma_config(dma_stream->dev, dma_stream->channel, &dma_stream->cfg);
+		if (ret < 0) {
+			LOG_ERR("Failed to configure DMA: %d", ret);
+			return ret;
+		}
 
-		// DMA configuration is statically initialized
-
-		//ret = dma_config(drv_cfg->dma_dev, drv_cfg->dma_channel, &dma_cfg);
-		//if (ret < 0) {
-		//	LOG_ERR("Failed to configure DMA: %d", ret);
-		//	return ret;
-		//}
-
-		//ret = dma_start(drv_cfg->dma_dev, drv_cfg->dma_channel);
-		//if (ret < 0) {
-		//	LOG_ERR("Failed to start DMA: %d", ret);
-		//	return ret;
-		//}
+		ret = dma_start(dma_stream->dev, dma_stream->channel);
+		if (ret < 0) {
+			LOG_ERR("Failed to start DMA: %d", ret);
+			return ret;
+		}
 
 		/* RDMAEN is already set, just trigger the basic software start */
-		//hal_ret = HAL_DFSDM_FilterRegularStart(&data->hfilter);
-		//if (hal_ret != HAL_OK) {
-		//	LOG_ERR("Failed to start DFSDM filter");
-		//	return -EIO;
-		//}
-	//} else {
+		/* Start MDF acquisition */
+		hal_ret = HAL_MDF_AcqStart(&data->hmdf, &data->filter_config);
+		if (hal_ret != HAL_OK) {
+			LOG_ERR("Failed to start MDF %s in DMA mode", dev->name);
+			k_mem_slab_free(data->mem_slab, data->buffer);
+			data->buffer = NULL;
+			return -EIO;
+		}
+	} else {
 		/* Allocate memory slab */
 		ret = k_mem_slab_alloc(data->mem_slab, &data->buffer, K_NO_WAIT);
 		if (ret < 0) {
@@ -390,7 +392,7 @@ static int dmic_stm32_mdf_start(const struct device *dev)
 			data->buffer = NULL;
 			return -EIO;
 		}
-	//}
+	}
 
 	data->state = DMIC_STATE_ACTIVE;
 
@@ -400,15 +402,16 @@ static int dmic_stm32_mdf_start(const struct device *dev)
 static int dmic_stm32_mdf_stop(const struct device *dev)
 {
 	struct dmic_stm32_mdf_data *data = dev->data;
+	struct stream *dma_stream = &data->dma_stream;
 	HAL_StatusTypeDef hal_ret;
 
 	/* Stop MDF acquisition */
-	//if (drv_dma != NULL) {
-	//	hal_ret = HAL_MDF_AcqStop(&data->hmdf);
-	//	dma_stop(drv_cfg->dma_dev, drv_cfg->dma_channel);
-	//} else {
+	if (dma_stream->dev != NULL) {
+		hal_ret = HAL_MDF_AcqStop(&data->hmdf);
+		dma_stop(dma_stream->dev, dma_stream->channel);
+	} else {
 		hal_ret = HAL_MDF_AcqStop_IT(&data->hmdf);
-	//}
+	}
 
 	if (hal_ret != HAL_OK) {
 		LOG_ERR("Failed to stop MDF in IRQ mode");
