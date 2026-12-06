@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <sys/errno.h>
 #define DT_DRV_COMPAT st_stm32_mdf
 
 #include <zephyr/audio/dmic.h>
@@ -41,6 +42,7 @@ struct dmic_stm32_mdf_scales {
 	int gain_db;
 };
 
+#ifdef CONFIG_DMIC_STM32_MDF_DMA
 struct stream {
 	const struct device *dev;
 	uint32_t channel; /* stores the channel for dma or mux */
@@ -49,13 +51,16 @@ struct stream {
 	uint8_t priority;
 	int fifo_threshold;
 };
+#endif
 
 struct dmic_stm32_mdf_data {
 	MDF_HandleTypeDef hmdf;
 	MDF_FilterConfigTypeDef filter_config;
 	volatile enum dmic_state state;
 	struct k_mem_slab *mem_slab;
+#ifdef CONFIG_DMIC_STM32_MDF_DMA
 	struct stream dma_stream;
+#endif
 	struct k_msgq *rx_queue;
 	uint16_t block_size;
 	uint32_t chan_map;
@@ -334,21 +339,73 @@ static void dmic_stm32_mdf_purge_rx_queue(struct dmic_stm32_mdf_data *data)
 	}
 }
 
-static void dmic_stm32_mdf_dma_callback()
+#ifdef CONFIG_DMIC_STM32_MDF_DMA
+static void dmic_stm32_mdf_dma_callback(const struct device *dma_dev, void *user_data,
+					uint32_t channel, int status)
 {
+	const struct device *dev = user_data;
+	struct dmic_stm32_mdf_data *data = dev->data;
+	void *slab_buf;
+	int ret;
+
+	if (status != DMA_STATUS_BLOCK && status != DMA_STATUS_COMPLETE) {
+		LOG_ERR("DMA Error occurred");
+		return;
+	}
+
+	/* Protect Cache: Invalidate the specific half-buffer so the CPU sees new RAM data */
+	//sys_cache_data_invd_range(data->dma_current_buffer, data->dma_half_block_size_in_bytes);
+
+	/* Grab a clean block from the user's mem_slab */
+	ret = k_mem_slab_alloc(data->mem_slab, &slab_buf, K_NO_WAIT);
+	if (ret < 0) {
+		LOG_ERR("Audio slab empty, dropping frame!");
+		return;
+	}
+
+	/* Shift and pack the data */
+	uint32_t num_samples = data->dma_half_block_size_in_bytes / sizeof(int32_t);
+
+	if (data->pcm_width == 16) {
+		int16_t *dst = (int16_t *)slab_buf;
+
+		for (uint32_t i = 0; i < num_samples; i++) {
+			/* Shift right by 16 to extract the MSB 16-bits of the audio */
+			dst[i] = (int16_t)(data->dma_current_buffer[i] >> 16);
+		}
+	} else {
+		int32_t *dst = (int32_t *)slab_buf;
+
+		for (uint32_t i = 0; i < num_samples; i++) {
+			/* Shift right by 8 to extract the 24-bit audio and sign-extend */
+			dst[i] = (data->dma_current_buffer[i] >> 8);
+		}
+	}
+
+	if (data->dma_current_buffer == data->dma_buffer_ptr[0]) {
+		data->dma_current_buffer = data->dma_buffer_ptr[1];
+	} else {
+		data->dma_current_buffer = data->dma_buffer_ptr[0];
+	}
+
+	/* Push completed block to the app queue */
+	ret = k_msgq_put(data->rx_queue, &slab_buf, K_NO_WAIT);
+	if (ret < 0) {
+		k_mem_slab_free(data->mem_slab, slab_buf);
+		LOG_ERR("RX queue full, dropped frame");
+	}
 }
 
-static int dmic_stm32_mdf_start(const struct device *dev)
+static int dmic_stm32_mdf_dma_start(const struct device *dev)
 {
 	struct dmic_stm32_mdf_data *data = dev->data;
 	struct stream *dma_stream = &data->dma_stream;
 	HAL_StatusTypeDef hal_ret;
 	int ret;
 
-	/* Reclaim any buffers left queued by a previous (stopped) capture so a
-	 * fresh start always begins with the full mem_slab available.
-	 */
-	dmic_stm32_mdf_purge_rx_queue(data);
+	if (dma_stream->dev != NULL) {
+		return -ENODEV;
+	}
 
 	/* Does dma_stream exists without DMA support ? */
 	if (dma_stream->dev != NULL) {
@@ -374,24 +431,52 @@ static int dmic_stm32_mdf_start(const struct device *dev)
 			data->buffer = NULL;
 			return -EIO;
 		}
-	} else {
-		/* Allocate memory slab */
-		ret = k_mem_slab_alloc(data->mem_slab, &data->buffer, K_NO_WAIT);
-		if (ret < 0) {
-			LOG_ERR("Could not allocate RX buffer. Dropping RX data: %d", ret);
-			data->state = DMIC_STATE_ERROR;
-			return ret;
-		}
-		data->buf_pos = 0;
 
-		/* Start MDF acquisition */
-		hal_ret = HAL_MDF_AcqStart_IT(&data->hmdf, &data->filter_config);
-		if (hal_ret != HAL_OK) {
-			LOG_ERR("Failed to start MDF %s in IRQ mode", dev->name);
-			k_mem_slab_free(data->mem_slab, data->buffer);
-			data->buffer = NULL;
-			return -EIO;
-		}
+	return 0;
+}
+
+static int dmic_stm32_mdf_dma_stop(const struct device *dev)
+{
+	return 0;
+}
+#endif /* CONFIG_DMIC_STM32_MDF_DMA */
+
+static int dmic_stm32_mdf_start(const struct device *dev)
+{
+	struct dmic_stm32_mdf_data *data = dev->data;
+	struct stream *dma_stream = &data->dma_stream;
+	HAL_StatusTypeDef hal_ret;
+	int ret;
+
+	/* Reclaim any buffers left queued by a previous (stopped) capture so a
+	 * fresh start always begins with the full mem_slab available.
+	 */
+	dmic_stm32_mdf_purge_rx_queue(data);
+
+#ifdef CONFIG_DMIC_STM32_MDF_DMA
+	ret = dmic_stm32_mdf_dma_start(dev);
+	if (ret != 0) {
+		LOG_ERR("Failed to start DMA: %d", ret);
+		return ret;
+	}
+#endif /* CONFIG_DMIC_STM32_MDF_DMA */
+
+	/* Allocate memory slab */
+	ret = k_mem_slab_alloc(data->mem_slab, &data->buffer, K_NO_WAIT);
+	if (ret < 0) {
+		LOG_ERR("Could not allocate RX buffer. Dropping RX data: %d", ret);
+		data->state = DMIC_STATE_ERROR;
+		return ret;
+	}
+	data->buf_pos = 0;
+
+	/* Start MDF acquisition */
+	hal_ret = HAL_MDF_AcqStart_IT(&data->hmdf, &data->filter_config);
+	if (hal_ret != HAL_OK) {
+		LOG_ERR("Failed to start MDF %s in IRQ mode", dev->name);
+		k_mem_slab_free(data->mem_slab, data->buffer);
+		data->buffer = NULL;
+		return -EIO;
 	}
 
 	data->state = DMIC_STATE_ACTIVE;
@@ -823,10 +908,6 @@ static int dmic_stm32_mdf_device_init(const struct device *dev)
 //data->dma_block.next_block = NULL;
 //
 //struct dma_config dma_cfg = {
-//	.source_data_size = 4,
-//	.dest_data_size = 4,
-//	.source_burst_length = 4,
-//	.dest_burst_length = 4,
 //	.head_block = &data->dma_block,
 //	.user_data = (void *)dev,
 //	.cyclic = 1,
@@ -834,22 +915,17 @@ static int dmic_stm32_mdf_device_init(const struct device *dev)
 //};
 
 #ifdef CONFIG_DMIC_STM32_MDF_DMA
-
 #define MDF_DMA_CHANNEL_INIT(flt, src, dest)                                               \
 	.dev = DEVICE_DT_GET(DT_DMAS_CTLR_BY_IDX(flt, 0)),                                 \
 	.channel = DT_DMAS_CELL_BY_IDX(flt, 0, channel),                                   \
 	.cfg = {                                                                           \
 		.dma_slot = STM32_DT_DMA_SLOT_BY_IDX(flt, 0),                              \
 		.channel_direction = src##_TO_##dest,                                      \
-		.source_data_size = STM32_DMA_CONFIG_##src##_DATA_SIZE(                    \
-			STM32_DT_DMA_CHANNEL_CONFIG_BY_IDX(flt, 0)),                       \
-		.dest_data_size = STM32_DMA_CONFIG_##dest##_DATA_SIZE(                     \
-			STM32_DT_DMA_CHANNEL_CONFIG_BY_IDX(flt, 0)),                       \
+		.source_data_size = 4,                                                     \
+		.dest_data_size = 4,                                                       \
 		/* single transfers (burst length = data size) */                          \
-		.source_burst_length = STM32_DMA_CONFIG_##src##_DATA_SIZE(                 \
-			STM32_DT_DMA_CHANNEL_CONFIG_BY_IDX(flt, 0)),                       \
-		.dest_burst_length = STM32_DMA_CONFIG_##dest##_DATA_SIZE(                  \
-			STM32_DT_DMA_CHANNEL_CONFIG_BY_IDX(flt, 0)),                       \
+		.source_burst_length = 4,                                                  \
+		.dest_burst_length = 4,                                                    \
 		.channel_priority = STM32_DMA_CONFIG_PRIORITY(                             \
 			STM32_DT_DMA_CHANNEL_CONFIG_BY_IDX(flt, 0)),                       \
 		.dma_callback = dmic_stm32_mdf_dma_callback,                               \
