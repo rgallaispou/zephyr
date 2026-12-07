@@ -46,8 +46,8 @@ struct dmic_stm32_mdf_scales {
 struct dmic_stm32_mdf_dma {
 	const struct device *dev;
 	uint32_t channel;
-	uint32_t slot;
-	uint32_t priority;
+	struct dma_config cfg;
+	struct dma_block_config blk;
 	int32_t *buf; /* Ping-pong buffer of two halves, one block of samples each */
 };
 #endif
@@ -60,7 +60,6 @@ struct dmic_stm32_mdf_data {
 #ifdef CONFIG_DMIC_STM32_MDF_DMA
 	struct dmic_stm32_mdf_dma dma;
 	uint32_t dma_half_samples;
-	struct dma_block_config dma_blk;
 #endif
 	struct k_msgq *rx_queue;
 	uint16_t block_size;
@@ -390,35 +389,13 @@ static void dmic_stm32_mdf_dma_callback(const struct device *dma_dev, void *user
 static int dmic_stm32_mdf_dma_start(const struct device *dev)
 {
 	struct dmic_stm32_mdf_data *data = dev->data;
-	struct dma_block_config *blk = &data->dma_blk;
-	struct dma_config dma_cfg = {
-		.dma_slot = data->dma.slot,
-		.channel_direction = PERIPHERAL_TO_MEMORY,
-		.source_data_size = sizeof(int32_t),
-		.dest_data_size = sizeof(int32_t),
-		.source_burst_length = sizeof(int32_t),
-		.dest_burst_length = sizeof(int32_t),
-		.channel_priority = data->dma.priority,
-		.block_count = 1,
-		.head_block = blk,
-		.user_data = (void *)dev,
-		.dma_callback = dmic_stm32_mdf_dma_callback,
-		.cyclic = 1,
-		.half_complete_callback_en = 1,
-	};
 	HAL_StatusTypeDef hal_ret;
 	int ret;
 
-	(void)memset(blk, 0, sizeof(*blk));
-	blk->source_address = (uint32_t)&data->hmdf.Instance->DFLTDR;
-	blk->dest_address = (uint32_t)data->dma.buf;
-	blk->block_size = 2U * data->dma_half_samples * sizeof(int32_t);
-	blk->source_addr_adj = DMA_ADDR_ADJ_NO_CHANGE;
-	blk->dest_addr_adj = DMA_ADDR_ADJ_INCREMENT;
-	blk->source_reload_en = 1;
-	blk->dest_reload_en = 1;
+	/* Only the length depends on the runtime block size */
+	data->dma.blk.block_size = 2U * data->dma_half_samples * sizeof(int32_t);
 
-	ret = dma_config(data->dma.dev, data->dma.channel, &dma_cfg);
+	ret = dma_config(data->dma.dev, data->dma.channel, &data->dma.cfg);
 	if (ret < 0) {
 		LOG_ERR("Failed to configure DMA: %d", ret);
 		return ret;
@@ -952,9 +929,30 @@ static int dmic_stm32_mdf_device_init(const struct device *dev)
 		    (.dma = {                                                                      \
 			    .dev = DEVICE_DT_GET(DT_DMAS_CTLR_BY_IDX(flt, 0)),                     \
 			    .channel = DT_DMAS_CELL_BY_IDX(flt, 0, channel),                       \
-			    .slot = STM32_DT_DMA_SLOT_BY_IDX(flt, 0),                              \
-			    .priority = STM32_DMA_CONFIG_PRIORITY(                                 \
-				    STM32_DT_DMA_CHANNEL_CONFIG_BY_IDX(flt, 0)),                   \
+			    .cfg = {                                                               \
+				    .dma_slot = STM32_DT_DMA_SLOT_BY_IDX(flt, 0),                  \
+				    .channel_direction = PERIPHERAL_TO_MEMORY,                     \
+				    .source_data_size = sizeof(int32_t),                           \
+				    .dest_data_size = sizeof(int32_t),                             \
+				    .source_burst_length = sizeof(int32_t),                        \
+				    .dest_burst_length = sizeof(int32_t),                          \
+				    .channel_priority = STM32_DMA_CONFIG_PRIORITY(                 \
+					    STM32_DT_DMA_CHANNEL_CONFIG_BY_IDX(flt, 0)),           \
+				    .block_count = 1,                                              \
+				    .head_block = &dmic_stm32_mdf_data_##flt.dma.blk,              \
+				    .user_data = (void *)DEVICE_DT_GET(flt),                       \
+				    .dma_callback = dmic_stm32_mdf_dma_callback,                   \
+				    .cyclic = 1,                                                   \
+				    .half_complete_callback_en = 1,                                \
+			    },                                                                     \
+			    .blk = {                                                               \
+				    .source_address = DT_REG_ADDR(flt) + offsetof(MDF_Filter_TypeDef, DFLTDR), \
+				    .dest_address = (uint32_t)dmic_stm32_mdf_dma_buf_##flt,        \
+				    .source_addr_adj = DMA_ADDR_ADJ_NO_CHANGE,                     \
+				    .dest_addr_adj = DMA_ADDR_ADJ_INCREMENT,                       \
+				    .source_reload_en = 1,                                         \
+				    .dest_reload_en = 1,                                           \
+			    },                                                                     \
 			    .buf = dmic_stm32_mdf_dma_buf_##flt,                                   \
 		    },),                                                                           \
 		    ())
