@@ -3,18 +3,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <sys/errno.h>
 #define DT_DRV_COMPAT st_stm32_mdf
 
 #include <zephyr/audio/dmic.h>
+#include <zephyr/cache.h>
 #include <zephyr/device.h>
 #include <zephyr/devicetree.h>
 #include <zephyr/drivers/clock_control.h>
 #include <zephyr/drivers/clock_control/stm32_clock_control.h>
 #include <zephyr/drivers/pinctrl.h>
 #include <zephyr/drivers/reset.h>
-#include <zephyr/drivers/dma/dma_stm32.h>
 #include <zephyr/drivers/dma.h>
+#include <zephyr/drivers/dma/dma_stm32.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/pm/device.h>
 #include <zephyr/sys/byteorder.h>
@@ -43,13 +43,12 @@ struct dmic_stm32_mdf_scales {
 };
 
 #ifdef CONFIG_DMIC_STM32_MDF_DMA
-struct stream {
+struct dmic_stm32_mdf_dma {
 	const struct device *dev;
-	uint32_t channel; /* stores the channel for dma or mux */
-	struct dma_config cfg;
-	struct dma_block_config blk_cfg;
-	uint8_t priority;
-	int fifo_threshold;
+	uint32_t channel;
+	uint32_t slot;
+	uint32_t priority;
+	int32_t *buf; /* Ping-pong buffer of two halves, one block of samples each */
 };
 #endif
 
@@ -59,7 +58,9 @@ struct dmic_stm32_mdf_data {
 	volatile enum dmic_state state;
 	struct k_mem_slab *mem_slab;
 #ifdef CONFIG_DMIC_STM32_MDF_DMA
-	struct stream dma_stream;
+	struct dmic_stm32_mdf_dma dma;
+	uint32_t dma_half_samples;
+	struct dma_block_config dma_blk;
 #endif
 	struct k_msgq *rx_queue;
 	uint16_t block_size;
@@ -340,111 +341,124 @@ static void dmic_stm32_mdf_purge_rx_queue(struct dmic_stm32_mdf_data *data)
 }
 
 #ifdef CONFIG_DMIC_STM32_MDF_DMA
+static bool dmic_stm32_mdf_use_dma(const struct dmic_stm32_mdf_data *data)
+{
+	return data->dma.dev != NULL;
+}
+
 static void dmic_stm32_mdf_dma_callback(const struct device *dma_dev, void *user_data,
 					uint32_t channel, int status)
 {
 	const struct device *dev = user_data;
 	struct dmic_stm32_mdf_data *data = dev->data;
+	uint8_t sample_size = DIV_ROUND_UP(data->pcm_width, 8);
+	const int32_t *src;
 	void *slab_buf;
 	int ret;
 
-	if (status != DMA_STATUS_BLOCK && status != DMA_STATUS_COMPLETE) {
-		LOG_ERR("DMA Error occurred");
+	if (status < 0) {
+		LOG_ERR("DMA error: %d", status);
+		data->state = DMIC_STATE_ERROR;
 		return;
 	}
 
-	/* Protect Cache: Invalidate the specific half-buffer so the CPU sees new RAM data */
-	//sys_cache_data_invd_range(data->dma_current_buffer, data->dma_half_block_size_in_bytes);
+	/* Half transfer: first half is ready. Transfer complete: second half is ready. */
+	src = (status == DMA_STATUS_BLOCK) ? data->dma.buf
+					   : data->dma.buf + data->dma_half_samples;
 
-	/* Grab a clean block from the user's mem_slab */
+	sys_cache_data_invd_range((void *)src, data->dma_half_samples * sizeof(int32_t));
+
 	ret = k_mem_slab_alloc(data->mem_slab, &slab_buf, K_NO_WAIT);
 	if (ret < 0) {
-		LOG_ERR("Audio slab empty, dropping frame!");
+		LOG_ERR("Could not allocate RX buffer, dropping block: %d", ret);
 		return;
 	}
 
-	/* Shift and pack the data */
-	uint32_t num_samples = data->dma_half_block_size_in_bytes / sizeof(int32_t);
-
-	if (data->pcm_width == 16) {
-		int16_t *dst = (int16_t *)slab_buf;
-
-		for (uint32_t i = 0; i < num_samples; i++) {
-			/* Shift right by 16 to extract the MSB 16-bits of the audio */
-			dst[i] = (int16_t)(data->dma_current_buffer[i] >> 16);
-		}
-	} else {
-		int32_t *dst = (int32_t *)slab_buf;
-
-		for (uint32_t i = 0; i < num_samples; i++) {
-			/* Shift right by 8 to extract the 24-bit audio and sign-extend */
-			dst[i] = (data->dma_current_buffer[i] >> 8);
-		}
+	for (uint32_t i = 0; i < data->dma_half_samples; i++) {
+		/* Sample is left aligned on 24 bits in the 32-bit data register */
+		dmic_stm32_mdf_write_sample((uint8_t *)slab_buf + i * sample_size, sample_size,
+					    src[i] >> MDF_DFLTDR_DR_Pos);
 	}
 
-	if (data->dma_current_buffer == data->dma_buffer_ptr[0]) {
-		data->dma_current_buffer = data->dma_buffer_ptr[1];
-	} else {
-		data->dma_current_buffer = data->dma_buffer_ptr[0];
-	}
-
-	/* Push completed block to the app queue */
 	ret = k_msgq_put(data->rx_queue, &slab_buf, K_NO_WAIT);
 	if (ret < 0) {
+		LOG_ERR("RX queue overflow, dropping block: %d", ret);
 		k_mem_slab_free(data->mem_slab, slab_buf);
-		LOG_ERR("RX queue full, dropped frame");
 	}
 }
 
 static int dmic_stm32_mdf_dma_start(const struct device *dev)
 {
 	struct dmic_stm32_mdf_data *data = dev->data;
-	struct stream *dma_stream = &data->dma_stream;
+	struct dma_block_config *blk = &data->dma_blk;
+	struct dma_config dma_cfg = {
+		.dma_slot = data->dma.slot,
+		.channel_direction = PERIPHERAL_TO_MEMORY,
+		.source_data_size = sizeof(int32_t),
+		.dest_data_size = sizeof(int32_t),
+		.source_burst_length = sizeof(int32_t),
+		.dest_burst_length = sizeof(int32_t),
+		.channel_priority = data->dma.priority,
+		.block_count = 1,
+		.head_block = blk,
+		.user_data = (void *)dev,
+		.dma_callback = dmic_stm32_mdf_dma_callback,
+		.cyclic = 1,
+		.half_complete_callback_en = 1,
+	};
 	HAL_StatusTypeDef hal_ret;
 	int ret;
 
-	if (dma_stream->dev != NULL) {
-		return -ENODEV;
+	(void)memset(blk, 0, sizeof(*blk));
+	blk->source_address = (uint32_t)&data->hmdf.Instance->DFLTDR;
+	blk->dest_address = (uint32_t)data->dma.buf;
+	blk->block_size = 2U * data->dma_half_samples * sizeof(int32_t);
+	blk->source_addr_adj = DMA_ADDR_ADJ_NO_CHANGE;
+	blk->dest_addr_adj = DMA_ADDR_ADJ_INCREMENT;
+	blk->source_reload_en = 1;
+	blk->dest_reload_en = 1;
+
+	ret = dma_config(data->dma.dev, data->dma.channel, &dma_cfg);
+	if (ret < 0) {
+		LOG_ERR("Failed to configure DMA: %d", ret);
+		return ret;
 	}
 
-	/* Does dma_stream exists without DMA support ? */
-	if (dma_stream->dev != NULL) {
-		/* Handle DMA here */
-		ret = dma_config(dma_stream->dev, dma_stream->channel, &dma_stream->cfg);
-		if (ret < 0) {
-			LOG_ERR("Failed to configure DMA: %d", ret);
-			return ret;
-		}
+	ret = dma_start(data->dma.dev, data->dma.channel);
+	if (ret < 0) {
+		LOG_ERR("Failed to start DMA: %d", ret);
+		return ret;
+	}
 
-		ret = dma_start(dma_stream->dev, dma_stream->channel);
-		if (ret < 0) {
-			LOG_ERR("Failed to start DMA: %d", ret);
-			return ret;
-		}
+	hal_ret = HAL_MDF_AcqStart(&data->hmdf, &data->filter_config);
+	if (hal_ret != HAL_OK) {
+		LOG_ERR("Failed to start MDF %s in DMA mode", dev->name);
+		(void)dma_stop(data->dma.dev, data->dma.channel);
+		return -EIO;
+	}
 
-		/* RDMAEN is already set, just trigger the basic software start */
-		/* Start MDF acquisition */
-		hal_ret = HAL_MDF_AcqStart(&data->hmdf, &data->filter_config);
-		if (hal_ret != HAL_OK) {
-			LOG_ERR("Failed to start MDF %s in DMA mode", dev->name);
-			k_mem_slab_free(data->mem_slab, data->buffer);
-			data->buffer = NULL;
-			return -EIO;
-		}
+	/* HAL_MDF_AcqStart() clears DFLTCR, so DMA requests are enabled afterwards */
+	data->hmdf.Instance->DFLTCR |= MDF_DFLTCR_DMAEN;
 
 	return 0;
 }
 
 static int dmic_stm32_mdf_dma_stop(const struct device *dev)
 {
-	return 0;
+	struct dmic_stm32_mdf_data *data = dev->data;
+	HAL_StatusTypeDef hal_ret;
+
+	hal_ret = HAL_MDF_AcqStop(&data->hmdf);
+	data->hmdf.Instance->DFLTCR &= ~MDF_DFLTCR_DMAEN;
+	(void)dma_stop(data->dma.dev, data->dma.channel);
+
+	return (hal_ret == HAL_OK) ? 0 : -EIO;
 }
 #endif /* CONFIG_DMIC_STM32_MDF_DMA */
 
 static int dmic_stm32_mdf_start(const struct device *dev)
 {
 	struct dmic_stm32_mdf_data *data = dev->data;
-	struct stream *dma_stream = &data->dma_stream;
 	HAL_StatusTypeDef hal_ret;
 	int ret;
 
@@ -454,10 +468,15 @@ static int dmic_stm32_mdf_start(const struct device *dev)
 	dmic_stm32_mdf_purge_rx_queue(data);
 
 #ifdef CONFIG_DMIC_STM32_MDF_DMA
-	ret = dmic_stm32_mdf_dma_start(dev);
-	if (ret != 0) {
-		LOG_ERR("Failed to start DMA: %d", ret);
-		return ret;
+	if (dmic_stm32_mdf_use_dma(data)) {
+		ret = dmic_stm32_mdf_dma_start(dev);
+		if (ret != 0) {
+			return ret;
+		}
+
+		data->state = DMIC_STATE_ACTIVE;
+
+		return 0;
 	}
 #endif /* CONFIG_DMIC_STM32_MDF_DMA */
 
@@ -487,17 +506,21 @@ static int dmic_stm32_mdf_start(const struct device *dev)
 static int dmic_stm32_mdf_stop(const struct device *dev)
 {
 	struct dmic_stm32_mdf_data *data = dev->data;
-	struct stream *dma_stream = &data->dma_stream;
 	HAL_StatusTypeDef hal_ret;
 
-	/* Stop MDF acquisition */
-	if (dma_stream->dev != NULL) {
-		hal_ret = HAL_MDF_AcqStop(&data->hmdf);
-		dma_stop(dma_stream->dev, dma_stream->channel);
-	} else {
-		hal_ret = HAL_MDF_AcqStop_IT(&data->hmdf);
-	}
+#ifdef CONFIG_DMIC_STM32_MDF_DMA
+	if (dmic_stm32_mdf_use_dma(data)) {
+		if (dmic_stm32_mdf_dma_stop(dev) != 0) {
+			LOG_ERR("Failed to stop MDF in DMA mode");
+			return -EIO;
+		}
+		data->state = DMIC_STATE_CONFIGURED;
 
+		return 0;
+	}
+#endif /* CONFIG_DMIC_STM32_MDF_DMA */
+
+	hal_ret = HAL_MDF_AcqStop_IT(&data->hmdf);
 	if (hal_ret != HAL_OK) {
 		LOG_ERR("Failed to stop MDF in IRQ mode");
 		return -EIO;
@@ -686,6 +709,24 @@ static int dmic_stm32_mdf_configure(const struct device *dev, struct dmic_cfg *c
 		LOG_ERR("Block size is not aligned with sample width");
 		return -EINVAL;
 	}
+
+#ifdef CONFIG_DMIC_STM32_MDF_DMA
+	if (dmic_stm32_mdf_use_dma(data)) {
+		uint32_t samples = stream->block_size / DIV_ROUND_UP(stream->pcm_width, 8);
+
+		if (samples == 0U || samples > CONFIG_DMIC_STM32_MDF_DMA_MAX_SAMPLES) {
+			LOG_ERR("Block must hold 1 to %d samples in DMA mode",
+				CONFIG_DMIC_STM32_MDF_DMA_MAX_SAMPLES);
+			return -EINVAL;
+		}
+		if (IS_ENABLED(CONFIG_DCACHE) &&
+		    ((samples * sizeof(int32_t)) % CONFIG_DCACHE_LINE_SIZE) != 0U) {
+			LOG_ERR("DMA half buffer must be a multiple of the cache line size");
+			return -EINVAL;
+		}
+		data->dma_half_samples = samples;
+	}
+#endif /* CONFIG_DMIC_STM32_MDF_DMA */
 
 	/* If DMIC was deinitialized, reinit here */
 	if (data->state == DMIC_STATE_UNINIT) {
@@ -900,49 +941,26 @@ static int dmic_stm32_mdf_device_init(const struct device *dev)
 	return pm_device_driver_init(dev, dmic_stm32_mdf_pm_action);
 }
 
-//data->dma_block.block_size = data->dma_half_block_size_in_bytes * 2;
-//data->dma_block.source_address = (uint32_t)&data->hfilter.Instance->FLTRDATAR;
-//data->dma_block.dest_address = (uint32_t)data->dma_buffer;
-//data->dma_block.source_reload_en = 1;
-//data->dma_block.dest_reload_en = 1;
-//data->dma_block.next_block = NULL;
-//
-//struct dma_config dma_cfg = {
-//	.head_block = &data->dma_block,
-//	.user_data = (void *)dev,
-//	.cyclic = 1,
-//	.half_complete_callback_en = 1,
-//};
-
 #ifdef CONFIG_DMIC_STM32_MDF_DMA
-#define MDF_DMA_CHANNEL_INIT(flt, src, dest)                                               \
-	.dev = DEVICE_DT_GET(DT_DMAS_CTLR_BY_IDX(flt, 0)),                                 \
-	.channel = DT_DMAS_CELL_BY_IDX(flt, 0, channel),                                   \
-	.cfg = {                                                                           \
-		.dma_slot = STM32_DT_DMA_SLOT_BY_IDX(flt, 0),                              \
-		.channel_direction = src##_TO_##dest,                                      \
-		.source_data_size = 4,                                                     \
-		.dest_data_size = 4,                                                       \
-		/* single transfers (burst length = data size) */                          \
-		.source_burst_length = 4,                                                  \
-		.dest_burst_length = 4,                                                    \
-		.channel_priority = STM32_DMA_CONFIG_PRIORITY(                             \
-			STM32_DT_DMA_CHANNEL_CONFIG_BY_IDX(flt, 0)),                       \
-		.dma_callback = dmic_stm32_mdf_dma_callback,                               \
-		.block_count = 1,                                                          \
-	},                                                                                 \
-	/* .src_addr_increment = DMA_ADDR_ADJ_NO_CHANGE, */                                \
-	/* .dst_addr_increment = DMA_ADDR_ADJ_INCREMENT, */                                \
+#define MDF_DMA_BUFFER(flt)                                                                        \
+	COND_CODE_1(DT_DMAS_HAS_IDX(flt, 0),                                                       \
+		    (static int32_t dmic_stm32_mdf_dma_buf_##flt[2 * CONFIG_DMIC_STM32_MDF_DMA_MAX_SAMPLES] \
+			    __aligned(MAX(32, CONFIG_DCACHE_LINE_SIZE));), ())
 
-#define MDF_DMA_CHANNEL(flt, src, dest)                                                            \
-	.dma_stream = {                                                                            \
-		COND_CODE_1(DT_DMAS_HAS_IDX(flt, 0),                                               \
-			    (MDF_DMA_CHANNEL_INIT(flt, src, dest)),                                \
-			    (NULL))                                                                \
-	},
+#define MDF_DMA_CHANNEL(flt)                                                                       \
+	COND_CODE_1(DT_DMAS_HAS_IDX(flt, 0),                                                       \
+		    (.dma = {                                                                      \
+			    .dev = DEVICE_DT_GET(DT_DMAS_CTLR_BY_IDX(flt, 0)),                     \
+			    .channel = DT_DMAS_CELL_BY_IDX(flt, 0, channel),                       \
+			    .slot = STM32_DT_DMA_SLOT_BY_IDX(flt, 0),                              \
+			    .priority = STM32_DMA_CONFIG_PRIORITY(                                 \
+				    STM32_DT_DMA_CHANNEL_CONFIG_BY_IDX(flt, 0)),                   \
+			    .buf = dmic_stm32_mdf_dma_buf_##flt,                                   \
+		    },),                                                                           \
+		    ())
 #else
-#define MDF_DMA_CHANNEL_INIT(flt, src, dest)
-#define MDF_DMA_CHANNEL(flt, src, dest)
+#define MDF_DMA_BUFFER(flt)
+#define MDF_DMA_CHANNEL(flt)
 #endif /* CONFIG_DMIC_STM32_MDF_DMA */
 
 #define RESHAPE_FILTER(flt)                                                                        \
@@ -960,6 +978,7 @@ static int dmic_stm32_mdf_device_init(const struct device *dev)
 
 #define MDF_FILTERS_DEFINE(flt)                                                                    \
 	PINCTRL_DT_DEFINE(flt);                                                                    \
+	MDF_DMA_BUFFER(flt)                                                                        \
                                                                                                    \
 	K_MSGQ_DEFINE(dmic_stm32_mdf_msgq_##flt, sizeof(void *),                                   \
 		      CONFIG_AUDIO_DMIC_STM32_QUEUE_SIZE, 4);                                      \
@@ -1017,7 +1036,7 @@ static int dmic_stm32_mdf_device_init(const struct device *dev)
 		},                                                                                 \
 		.filter_config = config_##flt,                                                     \
 		.rx_queue = &dmic_stm32_mdf_msgq_##flt,                                            \
-		MDF_DMA_CHANNEL(flt, PERIPHERAL, MEMORY)                                           \
+		MDF_DMA_CHANNEL(flt)                                                               \
 	};                                                                                         \
                                                                                                    \
 	DEVICE_DT_DEFINE(flt, dmic_stm32_mdf_init, NULL, &dmic_stm32_mdf_data_##flt,               \

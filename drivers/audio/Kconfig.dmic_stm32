@@ -51,16 +51,24 @@ config DMIC_STM32_MDF_DISCARD_SAMPLES
 	  Number of samples to be discarded every time the filter is
 	  re-started.
 
-
 config DMIC_STM32_MDF_DMA
 	bool "STM32 MCU MDF DMA Support"
 	default y
 	depends on $(dt_compat_any_child_has_prop,$(DT_COMPAT_ST_STM32_MDF),dmas)
 	select DMA
-	#select CACHE_MANAGEMENT if DCACHE
+	select CACHE_MANAGEMENT if DCACHE
 	help
 	  Enable the MDF DMA mode for MDF instances
 	  that enable dma channels in the device tree node of their filters.
+
+config DMIC_STM32_MDF_DMA_MAX_SAMPLES
+	int "Maximum number of samples per DMIC block in DMA mode"
+	default 1024
+	depends on DMIC_STM32_MDF_DMA
+	help
+	  Number of samples held by each half of the static DMA buffer of a
+	  filter. The driver allocates two halves (ping/pong) of 32-bit samples
+	  per filter using DMA. A DMIC block must not hold more samples.
 
 endif # AUDIO_DMIC_STM32_MDF
 
